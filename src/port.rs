@@ -87,6 +87,31 @@ impl Poller {
         Ok(())
     }
 
+    /// Deletes a source by descriptor number without borrowing the descriptor.
+    ///
+    /// # Safety
+    /// `fd` must have been added to this poller and no descriptor reusing the number may have
+    /// been added since. The descriptor itself may already be closed: closing dissociated it,
+    /// and the resulting `ENOENT` is swallowed like any other absent association.
+    pub unsafe fn delete_raw(&self, fd: RawFd) -> io::Result<()> {
+        // SAFETY: port_dissociate only looks the object up; a stale number reports ENOENT.
+        let res = unsafe {
+            libc::port_dissociate(
+                self.port_fd.as_raw_fd(),
+                libc::PORT_SOURCE_FD,
+                fd as libc::uintptr_t,
+            )
+        };
+        if res == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Deletes a file descriptor.
     pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
         #[cfg(feature = "tracing")]

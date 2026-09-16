@@ -124,6 +124,10 @@ pub mod os;
 /// Key associated with notifications.
 const NOTIFY_KEY: usize = usize::MAX;
 
+/// Key associated with the poller's own deadline timer, where a backend registers one. Distinct
+/// from [`NOTIFY_KEY`] so a wait can tell which internal source it reported.
+const TIMER_KEY: usize = usize::MAX - 1;
+
 /// Indicates that a file descriptor or socket can read or write without blocking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
@@ -551,10 +555,10 @@ impl Poller {
         interest: Event,
         mode: PollMode,
     ) -> io::Result<()> {
-        if interest.key == NOTIFY_KEY {
+        if interest.key == NOTIFY_KEY || interest.key == TIMER_KEY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the key is not allowed to be `usize::MAX`",
+                "the key is not allowed to be `usize::MAX` or `usize::MAX - 1`",
             ));
         }
         self.poller.add(source.raw(), interest, mode)
@@ -656,10 +660,10 @@ impl Poller {
         interest: Event,
         mode: PollMode,
     ) -> io::Result<()> {
-        if interest.key == NOTIFY_KEY {
+        if interest.key == NOTIFY_KEY || interest.key == TIMER_KEY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the key is not allowed to be `usize::MAX`",
+                "the key is not allowed to be `usize::MAX` or `usize::MAX - 1`",
             ));
         }
         self.poller.modify(source.source(), interest, mode)
@@ -691,6 +695,20 @@ impl Poller {
     /// ```
     pub fn delete(&self, source: impl AsSource) -> io::Result<()> {
         self.poller.delete(source.source())
+    }
+
+    /// Removes a source by descriptor number without borrowing the descriptor.
+    ///
+    /// For a source whose owner may already have closed the descriptor: closing removed it from
+    /// the kernel's interest list, so this only reports that removal and never constructs a
+    /// `BorrowedFd` the owner can no longer vouch for.
+    ///
+    /// # Safety
+    /// `fd` must have been added to this poller, and no descriptor reusing the number may have
+    /// been added since; otherwise the call removes the wrong source.
+    #[cfg(unix)]
+    pub unsafe fn delete_raw(&self, fd: std::os::unix::io::RawFd) -> io::Result<()> {
+        unsafe { self.poller.delete_raw(fd) }
     }
 
     /// Waits for at least one I/O event and returns the number of new events.
@@ -896,7 +914,9 @@ impl Events {
     /// ```
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = Event> + '_ {
-        self.events.iter().filter(|ev| ev.key != NOTIFY_KEY)
+        self.events
+            .iter()
+            .filter(|ev| ev.key != NOTIFY_KEY && ev.key != TIMER_KEY)
     }
 
     /// Delete all of the events in the container.
