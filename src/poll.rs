@@ -178,7 +178,17 @@ impl Poller {
 
     /// Deletes a file descriptor.
     pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
-        if self.notify.has_fd(fd.as_raw_fd()) {
+        // SAFETY: the borrow proves the descriptor is open.
+        unsafe { self.delete_raw(fd.as_raw_fd()) }
+    }
+
+    /// Deletes a source by descriptor number without borrowing the descriptor.
+    ///
+    /// # Safety
+    /// `fd` must have been added to this poller and no descriptor reusing the number may have
+    /// been added since. The descriptor itself may already be closed.
+    pub unsafe fn delete_raw(&self, fd: RawFd) -> io::Result<()> {
+        if self.notify.has_fd(fd) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
 
@@ -192,10 +202,7 @@ impl Poller {
         let _enter = span.enter();
 
         self.modify_fds(|fds| {
-            let data = fds
-                .fd_data
-                .remove(&fd.as_raw_fd())
-                .ok_or(io::ErrorKind::NotFound)?;
+            let data = fds.fd_data.remove(&fd).ok_or(io::ErrorKind::NotFound)?;
             fds.poll_fds.swap_remove(data.poll_fds_index);
             if let Some(swapped_pollfd) = fds.poll_fds.get(data.poll_fds_index) {
                 fds.fd_data

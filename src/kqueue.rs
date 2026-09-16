@@ -110,7 +110,12 @@ impl Poller {
         #[cfg(feature = "tracing")]
         let _enter = span.as_ref().map(|s| s.enter());
 
-        self.has_source(SourceId::Fd(fd.as_raw_fd()))?;
+        self.modify_raw(fd.as_raw_fd(), ev, mode)
+    }
+
+    /// Modifies a source by descriptor number; kqueue identifies sources by number alone.
+    fn modify_raw(&self, fd: RawFd, ev: Event, mode: PollMode) -> io::Result<()> {
+        self.has_source(SourceId::Fd(fd))?;
 
         let mode_flags = mode_to_flags(mode);
 
@@ -128,12 +133,12 @@ impl Poller {
         // A list of changes for kqueue.
         let changelist = [
             kqueue::Event::new(
-                kqueue::EventFilter::Read(fd.as_raw_fd()),
+                kqueue::EventFilter::Read(fd),
                 read_flags | kqueue::EventFlags::RECEIPT,
                 ev.key as _,
             ),
             kqueue::Event::new(
-                kqueue::EventFilter::Write(fd.as_raw_fd()),
+                kqueue::EventFilter::Write(fd),
                 write_flags | kqueue::EventFlags::RECEIPT,
                 ev.key as _,
             ),
@@ -228,10 +233,20 @@ impl Poller {
 
     /// Deletes a file descriptor.
     pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
-        // Simply delete interest in the file descriptor.
-        self.modify(fd, Event::none(0), PollMode::Oneshot)?;
+        // SAFETY: the borrow proves the descriptor is open.
+        unsafe { self.delete_raw(fd.as_raw_fd()) }
+    }
 
-        self.remove_source(SourceId::Fd(fd.as_raw_fd()))
+    /// Deletes a source by descriptor number without borrowing the descriptor.
+    ///
+    /// # Safety
+    /// `fd` must have been added to this poller and no descriptor reusing the number may have
+    /// been added since. The descriptor itself may already be closed.
+    pub unsafe fn delete_raw(&self, fd: RawFd) -> io::Result<()> {
+        // Simply delete interest in the file descriptor.
+        self.modify_raw(fd, Event::none(0), PollMode::Oneshot)?;
+
+        self.remove_source(SourceId::Fd(fd))
     }
 
     /// Waits for I/O events with an optional deadline.

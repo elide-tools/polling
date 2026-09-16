@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "redox"))]
@@ -34,6 +35,13 @@ pub struct Poller {
     /// Redox does not support timerfd.
     #[cfg(not(target_os = "redox"))]
     timer_fd: Option<OwnedFd>,
+
+    /// Whether `timer_fd` currently has a deadline programmed.
+    ///
+    /// The timerfd and the notifier are registered once, level-triggered, and drained by reading
+    /// them, so a wait only touches the timerfd when the requested deadline actually changes it.
+    #[cfg(not(target_os = "redox"))]
+    timer_armed: AtomicBool,
 }
 
 impl Poller {
@@ -58,6 +66,8 @@ impl Poller {
             notifier,
             #[cfg(not(target_os = "redox"))]
             timer_fd,
+            #[cfg(not(target_os = "redox"))]
+            timer_armed: AtomicBool::new(false),
         };
 
         unsafe {
@@ -65,15 +75,15 @@ impl Poller {
             if let Some(ref timer_fd) = poller.timer_fd {
                 poller.add(
                     timer_fd.as_raw_fd(),
-                    Event::none(crate::NOTIFY_KEY),
-                    PollMode::Oneshot,
+                    Event::readable(crate::TIMER_KEY),
+                    PollMode::Level,
                 )?;
             }
 
             poller.add(
                 poller.notifier.as_fd().as_raw_fd(),
                 Event::readable(crate::NOTIFY_KEY),
-                PollMode::Oneshot,
+                PollMode::Level,
             )?;
         }
 
@@ -145,6 +155,28 @@ impl Poller {
         Ok(())
     }
 
+    /// Deletes a source by descriptor number without borrowing the descriptor.
+    ///
+    /// # Safety
+    /// `fd` must have been added to this poller and no descriptor reusing the number may have
+    /// been added since. The descriptor itself may already be closed: closing dropped it from the
+    /// interest list, and the resulting error is the only effect.
+    pub unsafe fn delete_raw(&self, fd: RawFd) -> io::Result<()> {
+        // SAFETY: epoll_ctl with a null event only removes; a stale number fails with EBADF/ENOENT.
+        let res = unsafe {
+            libc::epoll_ctl(
+                self.epoll_fd.as_raw_fd(),
+                libc::EPOLL_CTL_DEL,
+                fd,
+                std::ptr::null_mut(),
+            )
+        };
+        if res == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Deletes a file descriptor.
     #[cfg_attr(not(feature = "tracing"), inline(always))]
     pub fn delete(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -175,33 +207,7 @@ impl Poller {
         let _enter = span.enter();
 
         let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-
-        #[cfg(not(target_os = "redox"))]
-        if let Some(ref timer_fd) = self.timer_fd {
-            // Configure the timeout using timerfd.
-            let new_val = Itimerspec {
-                it_interval: TS_ZERO,
-                it_value: match timeout {
-                    None => TS_ZERO,
-                    Some(t) => {
-                        let mut ts = TS_ZERO;
-                        ts.tv_sec = t.as_secs() as _;
-                        ts.tv_nsec = t.subsec_nanos() as _;
-                        ts
-                    }
-                },
-                ..unsafe { std::mem::zeroed() }
-            };
-
-            timerfd_settime(timer_fd, TimerfdTimerFlags::empty(), &new_val)?;
-
-            // Set interest in timerfd.
-            self.modify(
-                timer_fd.as_fd(),
-                Event::readable(crate::NOTIFY_KEY),
-                PollMode::Oneshot,
-            )?;
-        }
+        let drain_timer = self.arm_timer(timeout)?;
 
         #[cfg(not(target_os = "redox"))]
         let timer_fd = &self.timer_fd;
@@ -215,27 +221,83 @@ impl Poller {
             _ => None,
         };
 
-        // Wait for I/O events.
-        epoll::wait(
-            &self.epoll_fd,
-            spare_capacity(&mut events.list),
-            timeout.as_ref(),
-        )?;
+        self.wait_kernel(events, timeout.as_ref())?;
+        self.settle(events, drain_timer);
+        Ok(())
+    }
+
+    /// Program the timerfd for `timeout`, or disarm one left from an earlier wait. Returns whether
+    /// the wait that follows must drain the timerfd.
+    #[allow(clippy::needless_update)]
+    fn arm_timer(&self, timeout: Option<Duration>) -> io::Result<bool> {
+        #[cfg(target_os = "redox")]
+        {
+            let _ = timeout;
+            return Ok(false);
+        }
+        #[cfg(not(target_os = "redox"))]
+        {
+            // A zero timeout is handled by epoll itself, so only a real deadline needs the timerfd.
+            let want_timer = matches!(timeout, Some(t) if !t.is_zero());
+            let was_armed = self.timer_armed.load(Ordering::Relaxed);
+            if let Some(ref timer_fd) = self.timer_fd {
+                // The registration is permanent; only reprogram when the deadline changes, which
+                // means when one is wanted now or when one is still programmed from an earlier wait.
+                if want_timer || was_armed {
+                    let new_val = Itimerspec {
+                        it_interval: TS_ZERO,
+                        it_value: match timeout {
+                            Some(t) if want_timer => {
+                                let mut ts = TS_ZERO;
+                                ts.tv_sec = t.as_secs() as _;
+                                ts.tv_nsec = t.subsec_nanos() as _;
+                                ts
+                            }
+                            _ => TS_ZERO,
+                        },
+                        ..unsafe { std::mem::zeroed() }
+                    };
+
+                    timerfd_settime(timer_fd, TimerfdTimerFlags::empty(), &new_val)?;
+                    self.timer_armed.store(want_timer, Ordering::Relaxed);
+                }
+            }
+            Ok(want_timer || was_armed)
+        }
+    }
+
+    /// The kernel wait alone, so tests can act between it and [`Self::settle`].
+    fn wait_kernel(&self, events: &mut Events, timeout: Option<&Timespec>) -> io::Result<()> {
+        epoll::wait(&self.epoll_fd, spare_capacity(&mut events.list), timeout)?;
         #[cfg(feature = "tracing")]
         tracing::trace!(
             epoll_fd = ?self.epoll_fd.as_raw_fd(),
             res = ?events.list.len(),
             "new events",
         );
-
-        // Clear the notification (if received) and re-register interest in it.
-        self.notifier.clear();
-        self.modify(
-            self.notifier.as_fd(),
-            Event::readable(crate::NOTIFY_KEY),
-            PollMode::Oneshot,
-        )?;
         Ok(())
+    }
+
+    /// Drain the internal sources this wait reported. Both stay registered, so draining is what
+    /// clears their readiness. The notifier is drained only when the kernel reported it by its own
+    /// key: a notification landing after the wait returned belongs to the next wait, which the
+    /// level-triggered registration then wakes at once instead of the notification being lost.
+    fn settle(&self, events: &Events, drain_timer: bool) {
+        if reported(events, crate::NOTIFY_KEY) {
+            self.notifier.clear();
+        }
+        #[cfg(not(target_os = "redox"))]
+        if drain_timer {
+            if let Some(ref timer_fd) = self.timer_fd {
+                // Non-blocking: an expiry count is consumed, an unexpired timer reports EAGAIN.
+                // A timer programmed by an earlier wait may have expired between waits, so the
+                // drain does not depend on `timerfd_settime` resetting the count when it disarms.
+                let mut buf = [0u8; 8];
+                let _ = read(timer_fd, &mut buf);
+            }
+        }
+        #[cfg(target_os = "redox")]
+        let _ = drain_timer;
     }
 
     /// Sends a notification to wake up the current or next `wait()` call.
@@ -510,5 +572,79 @@ impl Notifier {
 
             Self::Pipe { read_pipe, .. } => while read(read_pipe, &mut [0u8; 1024]).is_ok() {},
         }
+    }
+}
+
+/// Whether the kernel reported the internal source registered under `key`.
+fn reported(events: &Events, key: usize) -> bool {
+    events.list.iter().any(|ev| ev.data.u64() as usize == key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reported_notifier(events: &Events) -> bool {
+        reported(events, crate::NOTIFY_KEY)
+    }
+
+    #[test]
+    fn notification_after_the_kernel_wait_reaches_the_next_wait() {
+        let poller = Poller::new().unwrap();
+        let mut events = Events::with_capacity(16);
+        let zero = Timespec::default();
+
+        // The kernel returns with nothing to report, then a notification races in before the
+        // wait settles. It must survive that settle.
+        poller.wait_kernel(&mut events, Some(&zero)).unwrap();
+        assert!(events.list.is_empty());
+        poller.notify().unwrap();
+        poller.settle(&events, false);
+
+        events.clear();
+        poller
+            .wait_deadline(&mut events, Some(Instant::now()))
+            .unwrap();
+        assert!(
+            reported_notifier(&events),
+            "the racing notification was lost"
+        );
+
+        // Reported, so drained: the wait after it is quiet.
+        events.clear();
+        poller
+            .wait_deadline(&mut events, Some(Instant::now()))
+            .unwrap();
+        assert!(!reported_notifier(&events));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "redox"))]
+    fn a_reported_timer_does_not_drain_a_racing_notification() {
+        let poller = Poller::new().unwrap();
+        let mut events = Events::with_capacity(16);
+
+        // The deadline passes, the kernel reports only the timer, and a notification lands
+        // before the wait settles: draining the timer must leave the notification alone.
+        let drain_timer = poller.arm_timer(Some(Duration::from_millis(1))).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        poller.wait_kernel(&mut events, None).unwrap();
+        assert!(reported(&events, crate::TIMER_KEY));
+        assert!(!reported_notifier(&events));
+        poller.notify().unwrap();
+        poller.settle(&events, drain_timer);
+
+        events.clear();
+        poller
+            .wait_deadline(&mut events, Some(Instant::now()))
+            .unwrap();
+        assert!(
+            reported_notifier(&events),
+            "the racing notification was lost"
+        );
+        assert!(
+            !reported(&events, crate::TIMER_KEY),
+            "the timer was not drained"
+        );
     }
 }
