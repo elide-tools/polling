@@ -21,6 +21,17 @@ use rustix::pipe::{pipe, pipe_with, PipeFlags};
 
 use crate::{Event, PollMode};
 
+/// Waits at least this long use epoll's own millisecond timeout, rounded up and so at most a
+/// millisecond late, instead of programming and draining the timerfd around every wait.
+const COARSE_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// Longer waits use the timerfd again: epoll's timeout is an `i32` count of milliseconds.
+const COARSE_TIMEOUT_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn coarse(timeout: Duration) -> bool {
+    (COARSE_TIMEOUT..=COARSE_TIMEOUT_LIMIT).contains(&timeout)
+}
+
 /// Interface to epoll.
 #[derive(Debug)]
 pub struct Poller {
@@ -217,6 +228,7 @@ impl Poller {
         // Timeout for epoll. In case of overflow, use no timeout.
         let timeout = match (timer_fd, timeout) {
             (_, Some(t)) if t == Duration::from_secs(0) => Some(Timespec::default()),
+            (Some(_), Some(t)) if coarse(t) => Timespec::try_from(t).ok(),
             (None, Some(t)) => Timespec::try_from(t).ok(),
             _ => None,
         };
@@ -237,8 +249,9 @@ impl Poller {
         }
         #[cfg(not(target_os = "redox"))]
         {
-            // A zero timeout is handled by epoll itself, so only a real deadline needs the timerfd.
-            let want_timer = matches!(timeout, Some(t) if !t.is_zero());
+            // Zero and coarse timeouts are handled by epoll itself, so only a fine deadline needs
+            // the timerfd.
+            let want_timer = matches!(timeout, Some(t) if !t.is_zero() && !coarse(t));
             let was_armed = self.timer_armed.load(Ordering::Relaxed);
             if let Some(ref timer_fd) = self.timer_fd {
                 // The registration is permanent; only reprogram when the deadline changes, which
@@ -616,6 +629,39 @@ mod tests {
             .wait_deadline(&mut events, Some(Instant::now()))
             .unwrap();
         assert!(!reported_notifier(&events));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "redox"))]
+    fn a_coarse_wait_leaves_the_timerfd_alone() {
+        let poller = Poller::new().unwrap();
+        let mut events = Events::with_capacity(16);
+
+        // A fine wait programs the timer; the coarse wait after it disarms it once, then no
+        // coarse wait touches it again.
+        poller
+            .wait_deadline(
+                &mut events,
+                Some(Instant::now() + Duration::from_micros(200)),
+            )
+            .unwrap();
+        assert!(poller.timer_armed.load(Ordering::Relaxed));
+        for _ in 0..2 {
+            events.clear();
+            let started = Instant::now();
+            let timeout = COARSE_TIMEOUT + Duration::from_millis(1);
+            poller
+                .wait_deadline(&mut events, Some(started + timeout))
+                .unwrap();
+            assert!(started.elapsed() >= timeout);
+            assert!(!poller.timer_armed.load(Ordering::Relaxed));
+            assert!(!reported(&events, crate::TIMER_KEY));
+        }
+        assert!(!poller.arm_timer(Some(COARSE_TIMEOUT)).unwrap());
+        assert!(!poller.arm_timer(Some(COARSE_TIMEOUT_LIMIT)).unwrap());
+        assert!(poller
+            .arm_timer(Some(COARSE_TIMEOUT_LIMIT + Duration::from_secs(1)))
+            .unwrap());
     }
 
     #[test]
